@@ -26,6 +26,137 @@ def client_hello(name):
     raise AssertionError("expected handshake")
 
 
+class FakeSocket:
+    """In-memory byte transport; no sockets are opened or network contacted."""
+    def __init__(self, incoming=b"", *, read_error=None, write_errors=None):
+        self.incoming = incoming
+        self.read_error = read_error
+        self.write_errors = write_errors or {}
+        self.writes = []
+
+    def settimeout(self, timeout):
+        pass
+
+    def recv(self, count):
+        if self.incoming:
+            data, self.incoming = self.incoming[:count], self.incoming[count:]
+            return data
+        if self.read_error:
+            raise self.read_error
+        return b""
+
+    def sendall(self, data):
+        self.writes.append(data)
+        if len(self.writes) in self.write_errors:
+            raise self.write_errors[len(self.writes)]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+
+class DiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        self.hello = client_hello(gate.DOMAIN)
+        self.valid_client = gate.CONNECT + self.hello
+        self.valid_proxy = b"HTTP/1.1 200 OK\r\n\r\n"
+
+    def run_tunnel(self, client, proxy=None, *, dial_error=None, ready=None):
+        state = type("State", (), {})()
+        state.upstream = ("test.invalid", 1)
+        state.failed = threading.Event()
+        state.failure_lock = threading.Lock()
+        state.failure = None
+        state.mark_failed = gate.Gate.mark_failed.__get__(state)
+        handler = object.__new__(gate.Tunnel)
+        handler.request = client
+        handler.server = state
+        if ready is None:
+            ready = [client]
+        with patch("socket.create_connection", return_value=proxy,
+                   side_effect=dial_error) as dial, patch(
+                       "select.select", return_value=(ready, [], [])):
+            handler.handle()
+        return state, dial
+
+    def assert_failure(self, expected, client, proxy=None, **kwargs):
+        state, dial = self.run_tunnel(client, proxy, **kwargs)
+        self.assertTrue(state.failed.is_set())
+        self.assertIs(state.failure, expected)
+        self.assertIs(review.GateFailure(state.failure).code, expected)
+        return dial
+
+    def test_initial_failures(self):
+        for expected, client in (
+                (gate.Failure.INITIAL_HEADER_EOF, FakeSocket()),
+                (gate.Failure.INITIAL_HEADER_INVALID, FakeSocket(b"x"*4096)),
+                (gate.Failure.CONNECT_POLICY, FakeSocket(
+                    gate.CONNECT.replace(b":443", b":80"))),
+                (gate.Failure.READ_TIMEOUT, FakeSocket(read_error=TimeoutError("discard"))),
+                (gate.Failure.WRITE_TIMEOUT, FakeSocket(
+                    gate.CONNECT, write_errors={1: TimeoutError("discard")})),
+                (gate.Failure.TLS_MALFORMED, FakeSocket(gate.CONNECT + b"bad")),
+                (gate.Failure.TLS_WRONG_SNI, FakeSocket(
+                    gate.CONNECT + client_hello("wrong.invalid"))),
+                (gate.Failure.TLS_IO, FakeSocket(
+                    gate.CONNECT, read_error=ConnectionResetError("discard")))):
+            with self.subTest(expected=expected):
+                self.assert_failure(expected, client).assert_not_called()
+
+    def test_platform_failures(self):
+        for expected, proxy, dial_error in (
+                (gate.Failure.CONNECT_TIMEOUT, None, TimeoutError("discard")),
+                (gate.Failure.PLATFORM_CONNECT_IO, None, OSError("discard")),
+                (gate.Failure.PLATFORM_HEADER_EOF, FakeSocket(), None),
+                (gate.Failure.PLATFORM_HEADER_INVALID, FakeSocket(b"x"*4096), None),
+                (gate.Failure.PLATFORM_CONNECT_REJECTED,
+                 FakeSocket(b"HTTP/1.1 403 Forbidden\r\n\r\n"), None),
+                (gate.Failure.READ_TIMEOUT,
+                 FakeSocket(read_error=TimeoutError("discard")), None),
+                (gate.Failure.WRITE_TIMEOUT,
+                 FakeSocket(write_errors={1: TimeoutError("discard")}), None),
+                (gate.Failure.PLATFORM_WRITE_IO,
+                 FakeSocket(self.valid_proxy,
+                            write_errors={2: ConnectionResetError("discard")}), None)):
+            with self.subTest(expected=expected):
+                dial = self.assert_failure(expected, FakeSocket(self.valid_client),
+                                           proxy, dial_error=dial_error)
+                dial.assert_called_once_with(("test.invalid", 1), timeout=12)
+
+    def test_relay_closure_requires_verified_tunnel(self):
+        for err in (None, ConnectionResetError("discard")):
+            client = FakeSocket(self.valid_client, read_error=err)
+            proxy = FakeSocket(self.valid_proxy)
+            state, dial = self.run_tunnel(client, proxy)
+            dial.assert_called_once_with(("test.invalid", 1), timeout=12)
+            self.assertEqual(proxy.writes, [gate.CONNECT, self.hello])
+            self.assertFalse(state.failed.is_set())
+            self.assertIsNone(state.failure)
+        client = FakeSocket(self.valid_client + b"payload")
+        proxy = FakeSocket(self.valid_proxy, write_errors={3: ConnectionResetError("discard")})
+        self.assertFalse(self.run_tunnel(client, proxy)[0].failed.is_set())
+
+    def test_relay_errors_remain_fatal(self):
+        for err, expected in ((TimeoutError("discard"), gate.Failure.READ_TIMEOUT),
+                              (OSError("discard"), gate.Failure.RELAY_IO)):
+            self.assert_failure(expected, FakeSocket(self.valid_client, read_error=err),
+                                FakeSocket(self.valid_proxy))
+        for err, expected in ((TimeoutError("discard"), gate.Failure.WRITE_TIMEOUT),
+                              (BrokenPipeError("discard"), gate.Failure.RELAY_IO)):
+            self.assert_failure(expected, FakeSocket(self.valid_client + b"payload"),
+                                FakeSocket(self.valid_proxy, write_errors={3: err}))
+        self.assert_failure(gate.Failure.RELAY_IDLE_TIMEOUT, FakeSocket(self.valid_client),
+                            FakeSocket(self.valid_proxy), ready=[])
+
+    def test_first_failure_is_fixed_code(self):
+        state, _ = self.run_tunnel(FakeSocket())
+        state.mark_failed("untrusted diagnostic")
+        self.assertIs(state.failure, gate.Failure.INITIAL_HEADER_EOF)
+        self.assertIs(review.GateFailure("untrusted diagnostic").code, gate.Failure.UNEXPECTED)
+
+
 class Offline(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir="/workspace")

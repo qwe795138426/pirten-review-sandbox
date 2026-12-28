@@ -15,7 +15,7 @@ import unicodedata
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 import bounded
-from gate import Gate, proxy_address
+from gate import Failure, Gate, proxy_address
 
 CONFIG = "7890afb9b5df73dfee216595e72233e5a3b5e06e366bed9d184766fc666c026f"
 LIMIT = 65536
@@ -86,7 +86,9 @@ class TurnFailure(Exception):
 
 
 class GateFailure(Exception):
-    pass
+    def __init__(self, code=None):
+        super().__init__()
+        self.code = code if isinstance(code, Failure) else Failure.UNEXPECTED
 
 
 def resources(raw):
@@ -204,7 +206,7 @@ def isolated(folder, prompt, limited=False):
                 thread.join()
         # server_close joins all handlers before accepting any result.
         if gate.failed.is_set():
-            raise GateFailure()
+            raise GateFailure(getattr(gate, "failure", None))
         return result
     finally:
         run("docker", "image", "remove", image)
@@ -244,7 +246,7 @@ def session(run, image, sockdir, gate, upstream, config, prompt, limited=False):
             "test ! -e /home/.codex && cat > /home/config.toml",
             data=config)
         if gate.failed.is_set():
-            raise GateFailure()
+            raise GateFailure(getattr(gate, "failure", None))
         run("docker", "exec", cid, *cli, "--version")
         run("docker", "exec", cid, *cli, *switches, "exec", "--help")
         if limited:
@@ -285,7 +287,7 @@ def session(run, image, sockdir, gate, upstream, config, prompt, limited=False):
                      "-c", 'shell_environment_policy.inherit="none"', "-", data=prompt,
                      keyed=True, check=False)
         if gate.failed.is_set():
-            raise GateFailure()
+            raise GateFailure(getattr(gate, "failure", None))
         if result.returncode:
             raise subprocess.CalledProcessError(result.returncode, ["codex"])
         return report(result.stdout)
@@ -327,6 +329,8 @@ def main(args):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
+    except GateFailure as exc:
+        sys.exit(f"Stopped: gate failure ({exc.code.value}). Raw diagnostics suppressed.")
     except ResourceLimits:
         sys.exit("Stopped: resource profile unavailable or invalid. No model call.")
     except subprocess.CalledProcessError as exc:
