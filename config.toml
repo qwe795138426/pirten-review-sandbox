@@ -1,0 +1,16 @@
+model = "gpt-6.3-astra"
+model_provider = "pirten"
+model_reasoning_effort = "high"
+approval_policy = "never"
+sandbox_mode = "read-only"
+web_search = "disabled"
+
+[model_providers.pirten]
+name = "Pirten"
+base_url = "https://api.pirten.com/v1"
+env_key = "PIRTEN_API_KEY"
+wire_api = "responses"
+# The gateway documents HTTP support. Start with HTTP for compatibility with
+# domain-scoped HTTPS secrets; do not assume WebSocket secret substitution.
+supports_websockets = false
+requires_openai_auth = false
