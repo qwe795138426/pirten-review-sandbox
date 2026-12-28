@@ -31,13 +31,35 @@ def require(ok):
         raise ValueError("policy check failed")
 
 
-def clean(data, limit):
-    require(0 < len(data) <= limit and data.strip())
-    text = data.decode("utf-8")
-    require(all(c in "\t\n\r" or not unicodedata.category(c).startswith("C") for c in text))
-    require(not re.search(r"(?i)-----BEGIN .*PRIVATE KEY|bearer\s+\S+|"
-                          r"(?:sk-|github_pat_|ghp_)[\w-]{12,}|melodia|"
-                          r"\b(?:A?GPL|LGPL)(?:v?\d|\b)", text))
+class TextRejected(ValueError):
+    """Carry a fixed category only. Never include a match or source line."""
+    def __init__(self,code):
+        super().__init__(code)
+        self.code=code
+
+
+def clean(data, limit, *, source=False):
+    if len(data)>limit:
+        raise TextRejected("size")
+    if not data.strip():
+        raise TextRejected("empty")
+    try:
+        text=data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise TextRejected("utf8") from None
+    if any(c not in "\t\n\r" and unicodedata.category(c).startswith("C") for c in text):
+        raise TextRejected("control_character")
+    if re.search(r"(?i)melodia|\b(?:A?GPL|LGPL)(?:v?\d|\b)",text):
+        raise TextRejected("restricted_material")
+    if re.search(r"(?i)-----BEGIN .*PRIVATE KEY|bearer\s+\S+",text):
+        raise TextRejected("suspected_secret")
+    for match in re.finditer(r"(?i)(?:sk-|github_pat_|ghp_)[\w-]{12,}",text):
+        # The literal Codex option contains the substring sk-for-approval.
+        # No other prefix or suffix is exempt. Static and prompt scans stay strict.
+        if source and match.start()>=4 and text[match.start()-4:match.end()+1] in (
+                '"--ask-for-approval"', "'--ask-for-approval'"):
+            continue
+        raise TextRejected("suspected_secret")
     return text
 
 

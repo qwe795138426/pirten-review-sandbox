@@ -10,18 +10,18 @@ class OutputLimit(Exception):
     pass
 
 
-def run(args, *, cwd, env, data=None, check=True, timeout=40, on_line=None):
+def run(args, *, cwd, env, data=None, check=True, timeout=40, on_line=None, on_abort=None):
     deadline = time.monotonic() + timeout
     with selectors.DefaultSelector() as sel, subprocess.Popen(
             args, cwd=cwd, env=env, start_new_session=True,
             stdin=subprocess.PIPE if data else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as p:
+        out, err = bytearray(), bytearray()
         try:
             if data:
                 remaining = memoryview(data)
                 os.set_blocking(p.stdin.fileno(), False)
                 sel.register(p.stdin, selectors.EVENT_WRITE)
-            out, err = bytearray(), bytearray()
             offset = 0
             sel.register(p.stdout, selectors.EVENT_READ, (out, 1024 * 1024))
             sel.register(p.stderr, selectors.EVENT_READ, (err, 65536))
@@ -58,6 +58,8 @@ def run(args, *, cwd, env, data=None, check=True, timeout=40, on_line=None):
             except ProcessLookupError:
                 pass
             p.wait()
+            if on_abort:
+                on_abort(out, err)
             raise
     if check and rc:
         raise subprocess.CalledProcessError(rc, args)
